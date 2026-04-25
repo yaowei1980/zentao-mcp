@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { encrypt, decrypt } from "./crypto.js";
 
 function escapeTomlString(value) {
   return String(value).replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/\"/g, "\\\"");
@@ -42,10 +43,8 @@ function parseToml(text) {
 function toToml(config) {
   const lines = [];
   lines.push('# zentao CLI config');
-  lines.push('# WARNING: stored as plaintext');
   if (config.zentaoUrl) lines.push(`zentaoUrl = "${escapeTomlString(config.zentaoUrl)}"`);
   if (config.zentaoAccount) lines.push(`zentaoAccount = "${escapeTomlString(config.zentaoAccount)}"`);
-  if (config.zentaoPassword) lines.push(`zentaoPassword = "${escapeTomlString(config.zentaoPassword)}"`);
   lines.push("");
   return lines.join("\n");
 }
@@ -61,21 +60,76 @@ export function getConfigPath({ env = process.env } = {}) {
   return path.join(getConfigDir(env), "zentao", "config.toml");
 }
 
-export function loadConfig({ env = process.env } = {}) {
-  const filePath = getConfigPath({ env });
+function getCredentialsPath({ env = process.env } = {}) {
+  return path.join(getConfigDir(env), "zentao", ".credentials");
+}
+
+function getKeyPath({ env = process.env } = {}) {
+  return path.join(getConfigDir(env), "zentao", ".key");
+}
+
+function saveCredentials(password, { env = process.env } = {}) {
+  const filePath = getCredentialsPath({ env });
+  const keyPath = getKeyPath({ env });
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const encrypted = encrypt(password, keyPath);
+  fs.writeFileSync(filePath, JSON.stringify(encrypted), { encoding: "utf8", mode: 0o600 });
+}
+
+function loadCredentials({ env = process.env } = {}) {
+  const filePath = getCredentialsPath({ env });
+  const keyPath = getKeyPath({ env });
   try {
     const raw = fs.readFileSync(filePath, "utf8");
-    const data = parseToml(raw);
-    if (!data || typeof data !== "object") return null;
-    return data;
-  } catch (error) {
+    const encrypted = JSON.parse(raw);
+    return decrypt(encrypted, keyPath);
+  } catch {
     return null;
   }
+}
+
+export function loadConfig({ env = process.env } = {}) {
+  const filePath = getConfigPath({ env });
+  let data;
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    data = parseToml(raw);
+    if (!data || typeof data !== "object") return null;
+  } catch {
+    return null;
+  }
+
+  // Load encrypted password from credentials file
+  const encryptedPassword = loadCredentials({ env });
+  if (encryptedPassword) {
+    data.zentaoPassword = encryptedPassword;
+  }
+
+  // Migrate: if plaintext password still in config.toml, move to encrypted file
+  if (data.zentaoPassword && !encryptedPassword) {
+    saveCredentials(data.zentaoPassword, { env });
+    // Remove plaintext password from TOML
+    delete data.zentaoPassword;
+    fs.writeFileSync(filePath, toToml(data), { encoding: "utf8", mode: 0o600 });
+    // Reload the config without password in TOML
+    const raw = fs.readFileSync(filePath, "utf8");
+    data = parseToml(raw);
+    data.zentaoPassword = loadCredentials({ env });
+  }
+
+  return data;
 }
 
 export function saveConfig(config, { env = process.env } = {}) {
   const filePath = getConfigPath({ env });
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, toToml(config), "utf8");
+
+  // Save password to encrypted credentials file
+  if (config.zentaoPassword) {
+    saveCredentials(config.zentaoPassword, { env });
+  }
+
+  // Save non-sensitive config to TOML (without password)
+  fs.writeFileSync(filePath, toToml(config), { encoding: "utf8", mode: 0o600 });
   return filePath;
 }

@@ -10,16 +10,50 @@ function printHelp() {
   process.stdout.write(`  zentao login --zentao-url=... --zentao-account=... --zentao-password=... [--yes]\n`);
   process.stdout.write(`\n`);
   process.stdout.write(`Notes:\n`);
-  process.stdout.write(`  Credentials are stored as plaintext TOML in your user config directory.\n`);
+  process.stdout.write(`  Password is stored encrypted in a separate file; other settings in TOML.\n`);
 }
 
-async function prompt(question) {
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    return await new Promise((resolve) => rl.question(question, resolve));
-  } finally {
-    rl.close();
+async function prompt(question, { hidden = false } = {}) {
+  if (!hidden || !process.stdin.isTTY) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      return await new Promise((resolve) => rl.question(question, resolve));
+    } finally {
+      rl.close();
+    }
   }
+
+  // Hidden input (e.g. password) using raw mode
+  process.stdout.write(question);
+  return new Promise((resolve) => {
+    const stdin = process.stdin;
+    stdin.setRawMode(true);
+    let value = "";
+    const onData = (ch) => {
+      const c = ch.toString();
+      if (c === "\n" || c === "\r") {
+        stdin.setRawMode(false);
+        stdin.removeListener("data", onData);
+        stdin.pause();
+        process.stdout.write("\n");
+        resolve(value);
+      } else if (c === "\u007f" || c === "\b") {
+        // Backspace
+        if (value.length > 0) value = value.slice(0, -1);
+      } else if (c === "\u0003") {
+        // Ctrl+C
+        stdin.setRawMode(false);
+        stdin.removeListener("data", onData);
+        stdin.pause();
+        process.stdout.write("\n");
+        process.exit(1);
+      } else {
+        value += c;
+      }
+    };
+    stdin.resume();
+    stdin.on("data", onData);
+  });
 }
 
 export async function runLogin({ argv = [], env = process.env } = {}) {
@@ -36,7 +70,7 @@ export async function runLogin({ argv = [], env = process.env } = {}) {
 
   if (!baseUrl && !yes) baseUrl = String(await prompt("ZENTAO_URL: ")).trim();
   if (!account && !yes) account = String(await prompt("ZENTAO_ACCOUNT: ")).trim();
-  if (!password && !yes) password = String(await prompt("ZENTAO_PASSWORD (echoed): ")).trim();
+  if (!password && !yes) password = String(await prompt("ZENTAO_PASSWORD: ", { hidden: true })).trim();
 
   if (!baseUrl || !account || !password) {
     throw new Error("Missing credentials. Provide flags/env, or run interactively.");
